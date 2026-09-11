@@ -1,0 +1,245 @@
+import numpy as np
+import h5py
+
+# --- Force Interactive GUI Backend ---
+import matplotlib
+
+matplotlib.use('TkAgg')
+import matplotlib.pyplot as plt
+from matplotlib.widgets import Slider
+
+
+class UnifiedHFBLatticeEngine:
+    def __init__(self, size=64):
+        self.N = size
+
+        # 1. Coordinate Grid Setup
+        x = np.linspace(-4.0, 4.0, self.N)
+        y = np.linspace(-4.0, 4.0, self.N)
+        self.X, self.Y = np.meshgrid(x, y)
+        self.dx = x[1] - x[0]
+
+        # Adaptive Time-Stepping Setup
+        self.dt_base = 0.02
+        self.dt = self.dt_base
+        self.tau = 0.0
+
+        # 2. Particle Coordinate Trackers
+        self.pos_exoton = np.array([-1.5, 0.5])  # +1g Magnetic Exoton
+        self.pos_endoton = np.array([1.5, -0.5])  # -1g Magnetic Endoton
+        self.pos_isoton = np.array([0.0, 1.2])  # ~0g Higgs Buffer Isoton
+
+        self.vel_exoton = np.array([0.2, -0.2])
+        self.vel_endoton = np.array([-0.2, 0.2])
+        self.vel_isoton = np.array([0.05, -0.1])
+
+        # 3. Target Adaptive Pinning Well
+        self.pos_well = np.array([0.0, 0.0])
+        self.r_well = 0.4
+        self.is_ex_pinned = False
+        self.is_en_pinned = False
+
+        # 4. Physical Constants & HFB Coupling Constants
+        self.g_magnetic = 2.5
+        self.g_elastic = 1.5
+        self.lambda_elastic = 0.8
+        self.g_pairing = 4.5  # BCS/Bogoliubov pairing channel strength
+        self.hbar_m = 0.5  # Effective kinetic mass parameter hbar^2/2m
+        self.mu_chem = 1.2  # Chemical potential background
+        self.alpha_mix = 0.2  # SCF density mixing parameter
+
+        # Initialize continuous density fields
+        self.rho = np.zeros((self.N, self.N))
+        self.kappa = np.zeros((self.N, self.N))
+        self.Delta = np.ones((self.N, self.N)) * 0.5
+        self.xi_heal = np.zeros((self.N, self.N))
+
+        # Precompute Fourier Kernel & High-k Spectral Filter
+        self.K_fft, self.spectral_filter = self._precompute_hartree_kernel_and_filter()
+
+        # Initialize HDF5 Storage Archive
+        self.file_name = r"unified_hfb_master.h5"
+        with h5py.File(self.file_name, "w") as f:
+            f.create_dataset("tau", shape=(0,), maxshape=(None,), dtype="f8")
+            f.create_dataset("field_mu", shape=(0, self.N, self.N), maxshape=(None, self.N, self.N), dtype="f8")
+            f.create_dataset("gap_delta", shape=(0, self.N, self.N), maxshape=(None, self.N, self.N), dtype="f8")
+            f.create_dataset("xi_healing", shape=(0, self.N, self.N), maxshape=(None, self.N, self.N), dtype="f8")
+
+    def _precompute_hartree_kernel_and_filter(self):
+        """Calculates soft-core Yukawa-Coulomb potential & anti-aliasing spectral filter."""
+        # FIX A: Soften potential core using grid-scale epsilon to prevent 1/R divergence
+        eps = self.dx
+        R_soft = np.sqrt(self.X ** 2 + self.Y ** 2 + eps ** 2)
+
+        V_r = (self.g_magnetic / R_soft) - (self.g_elastic * np.exp(-R_soft / self.lambda_elastic) / R_soft)
+
+        # Boundary offset shift
+        R_max = 4.0
+        V_edge = (self.g_magnetic / R_max) - (self.g_elastic * np.exp(-R_max / self.lambda_elastic) / R_max)
+        V_r -= V_edge
+
+        K_fft = np.fft.fft2(V_r)
+
+        # FIX C: Gaussian spectral filter to damp high-frequency Gibbs ringing
+        kx = np.fft.fftfreq(self.N)
+        ky = np.fft.fftfreq(self.N)
+        Kx, Ky = np.meshgrid(kx, ky)
+        K_sq = Kx ** 2 + Ky ** 2
+        spectral_filter = np.exp(-5.0 * K_sq)
+
+        return K_fft, spectral_filter
+
+    def compute_hartree_potential(self, rho_m):
+        """Solves Poisson-elastic field equation with anti-aliasing spectral filtering."""
+        rho_k = np.fft.fft2(rho_m)
+        V_H_k = rho_k * self.K_fft * self.spectral_filter
+        return np.fft.ifft2(V_H_k).real
+
+    def solve_hfb_and_healing_fields(self, V_H):
+        """Executes localized SCF update step with smooth healing length regularization."""
+        kinetic_diag = 2.0 * self.hbar_m / (self.dx ** 2)
+        xi_normal = kinetic_diag + V_H - self.mu_chem
+
+        E_uv = np.sqrt(xi_normal ** 2 + self.Delta ** 2)
+        E_uv[E_uv == 0] = 1e-5
+
+        V_k_sq = 0.5 * (1.0 - (xi_normal / E_uv))
+        U_k_V_k = 0.5 * (self.Delta / E_uv)
+
+        rho_computed = 2.0 * V_k_sq
+        self.rho = (1.0 - self.alpha_mix) * self.rho + self.alpha_mix * rho_computed
+
+        kappa_computed = U_k_V_k
+        self.kappa = (1.0 - self.alpha_mix) * self.kappa + self.alpha_mix * kappa_computed
+
+        self.Delta = -self.g_pairing * self.kappa
+
+        # FIX B: Smooth regularization of Delta floor to prevent xi_heal blowup near zero-crossings
+        delta_clamped = np.sqrt(np.abs(self.Delta) ** 2 + 1e-2)
+        self.xi_heal = np.sqrt(self.hbar_m / delta_clamped)
+
+    def adapt_timestep(self):
+        """Dynamically adjusts dt based on maximum field gradient norm to resolve defects cleanly."""
+        grad_y, grad_x = np.gradient(self.Delta, self.dx)
+        max_grad = np.max(np.hypot(grad_x, grad_y))
+
+        # Scale dt down when steep defect lines emerge; cap between 0.002 and dt_base
+        target_dt = self.dt_base / (1.0 + 0.5 * max_grad)
+        self.dt = np.clip(target_dt, 0.002, self.dt_base)
+
+    def process_kinematics(self):
+        """Processes dynamic particle coordinates moving through the calculated Hartree landscape."""
+        if not self.is_ex_pinned and np.linalg.norm(self.pos_exoton - self.pos_well) <= self.r_well:
+            self.is_ex_pinned = True
+            self.pos_exoton = self.pos_well.copy()
+            self.vel_exoton *= 0
+        if not self.is_en_pinned and np.linalg.norm(self.pos_endoton - self.pos_well) <= self.r_well:
+            self.is_en_pinned = True
+            self.pos_endoton = self.pos_well.copy()
+            self.vel_endoton *= 0
+
+        r_vector = self.pos_endoton - self.pos_exoton
+        d_val = np.max([np.linalg.norm(r_vector), 0.1])
+
+        f_base = ((self.g_magnetic / d_val ** 2) + (self.g_elastic * np.exp(-d_val / self.lambda_elastic) / d_val)) * (
+                r_vector / d_val
+        )
+
+        acc_ex = f_base if not self.is_ex_pinned else np.zeros(2)
+        acc_en = -f_base if not self.is_en_pinned else np.zeros(2)
+
+        self.vel_exoton += acc_ex * self.dt
+        self.vel_endoton += acc_en * self.dt
+        self.pos_exoton += self.vel_exoton * self.dt
+        self.pos_endoton += self.vel_endoton * self.dt
+
+    def run_frame(self, frame_idx):
+        """Advances lattice evolution using adaptive dt and logs frame into HDF5 archive."""
+        self.adapt_timestep()
+        self.tau += self.dt
+        self.process_kinematics()
+
+        sigma = 0.35
+        g_ex = 5.0 * np.exp(
+            -((self.X - self.pos_exoton[0]) ** 2 + (self.Y - self.pos_exoton[1]) ** 2) / (2 * sigma ** 2)
+        )
+        g_en = -5.0 * np.exp(
+            -((self.X - self.pos_endoton[0]) ** 2 + (self.Y - self.pos_endoton[1]) ** 2) / (2 * sigma ** 2)
+        )
+        rho_magnetic = g_ex + g_en
+
+        V_H = self.compute_hartree_potential(rho_magnetic)
+        self.solve_hfb_and_healing_fields(V_H)
+
+        M_Well = (((self.X) ** 2 + (self.Y) ** 2 <= self.r_well ** 2) & (
+                (self.X) ** 2 + (self.Y) ** 2 >= (self.r_well - 0.04) ** 2
+        )).astype(float) * 2.0
+        field_mu = rho_magnetic + V_H * 0.1 + M_Well
+
+        with h5py.File(self.file_name, "a") as f:
+            f["tau"].resize((f["tau"].shape[0] + 1,))
+            f["field_mu"].resize((f["field_mu"].shape[0] + 1, self.N, self.N))
+            f["gap_delta"].resize((f["gap_delta"].shape[0] + 1, self.N, self.N))
+            f["xi_healing"].resize((f["xi_healing"].shape[0] + 1, self.N, self.N))
+
+            f["tau"][-1] = self.tau
+            f["field_mu"][-1, :, :] = field_mu
+            f["gap_delta"][-1, :, :] = self.Delta
+            f["xi_healing"][-1, :, :] = self.xi_heal
+
+
+def launch_master_viewer():
+    """Launches interactive 3D Matplotlib GUI with slider controls for time series inspection."""
+    with h5py.File("unified_hfb_master.h5", "r") as f:
+        mu_hist = np.array(f["field_mu"])
+        delta_hist = np.array(f["gap_delta"])
+        tau_hist = np.array(f["tau"])
+
+    fig = plt.figure(figsize=(8, 3.5))
+    ax1 = fig.add_subplot(121, projection='3d')
+    ax2 = fig.add_subplot(122, projection='3d')
+    plt.subplots_adjust(bottom=0.25)
+
+    x = np.linspace(-4.0, 4.0, mu_hist.shape[2])
+    y = np.linspace(-4.0, 4.0, mu_hist.shape[1])
+    X, Y = np.meshgrid(x, y)
+
+    surf1 = [ax1.plot_surface(X, Y, mu_hist[0], cmap="coolwarm", edgecolor='none', alpha=0.85, vmin=-4.0, vmax=4.0)]
+    ax1.set_title(r"Composite Mean Field (Hartree + Coordinates)", fontsize=10)
+    ax1.set_zlim(-6.0, 6.0)
+
+    surf2 = [ax2.plot_surface(X, Y, delta_hist[0], cmap="viridis", edgecolor='none', alpha=0.85, vmin=-4.0, vmax=4.0)]
+    ax2.set_title(r"Self-Consistent Bogoliubov Gap $\Delta(\mathbf{r})$", fontsize=10)
+    ax2.set_zlim(-6.0, 6.0)
+
+    ax_slider = plt.axes([0.25, 0.08, 0.5, 0.03], facecolor='lightgoldenrodyellow')
+    frame_slider = Slider(ax_slider, 'HFB Clock Axis', 0, len(tau_hist) - 1, valinit=0, valfmt='%d', valstep=1)
+
+    def update_plots(val):
+        idx = int(frame_slider.val)
+        surf1[0].remove()
+        surf2[0].remove()
+
+        surf1[0] = ax1.plot_surface(X, Y, mu_hist[idx], cmap="coolwarm", edgecolor='none', alpha=0.85, vmin=-4.0,
+                                    vmax=4.0)
+        surf2[0] = ax2.plot_surface(X, Y, delta_hist[idx], cmap="viridis", edgecolor='none', alpha=0.85, vmin=-4.0,
+                                    vmax=4.0)
+
+        fig.suptitle(f"Unified HFB Multilayer Space-Time Grid Simulation (τ = {tau_hist[idx]:.3f})", fontsize=12)
+        fig.canvas.draw_idle()
+
+    frame_slider.on_changed(update_plots)
+    plt.show()
+
+
+if __name__ == "__main__":
+    print("=== BOOTING UNIFIED HFB MEAN-FIELD & HEALING LENGTH SOUP MATRIX ===")
+    engine = UnifiedHFBLatticeEngine()
+
+    for frame in range(120):
+        engine.run_frame(frame)
+        if frame % 20 == 0:
+            print(f" -> Frame {frame}/120 integrated successfully (τ = {engine.tau:.3f}, dt = {engine.dt:.4f}).")
+
+    print("\n[SUCCESS] Matrix architecture compiled. Spawning dual-window 3D visualization canvas...")
+    launch_master_viewer()

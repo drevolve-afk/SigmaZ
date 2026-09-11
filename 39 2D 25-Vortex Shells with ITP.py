@@ -1,0 +1,163 @@
+import numpy as np
+import matplotlib.pyplot as plt
+from matplotlib.widgets import Slider
+
+# -----------------------------------------------------------------------------
+# 1. Grid & Physical Setup
+# -----------------------------------------------------------------------------
+N = 256  # Spatial resolution
+L = 24.0  # Grid size [-L/2, L/2]
+dx = L / N
+x = np.linspace(-L / 2, L / 2, N, endpoint=False)
+y = np.linspace(-L / 2, L / 2, N, endpoint=False)
+X, Y = np.meshgrid(x, y)
+
+# Fourier momentum grid
+kx = np.fft.fftfreq(N, d=dx) * 2 * np.pi
+ky = np.fft.fftfreq(N, d=dx) * 2 * np.pi
+KX, KY = np.meshgrid(kx, ky)
+K2 = KX ** 2 + KY ** 2
+
+hbar = 1.0
+m = 1.0
+g = 1.0
+n0 = 1.0
+xi = 1.0 / np.sqrt(2 * g * n0)
+
+dtau = 0.005  # Imaginary time step
+steps_per_frame = 10
+total_frames = 100
+
+# Total norm targeted during relaxation
+target_norm = np.sqrt(np.sum(np.ones((N, N)) * n0) * dx ** 2)
+
+# -----------------------------------------------------------------------------
+# 2. 1-6-6-12 Initial Geometry & Pinning Potential
+# -----------------------------------------------------------------------------
+a0 = 2.4
+vortex_coords = [(0.0, 0.0)]
+vortex_charges = [+1]
+
+# Ring 1: 6 vortices
+for i in range(6):
+    ang = i * (2 * np.pi / 6)
+    vortex_coords.append((a0 * np.cos(ang), a0 * np.sin(ang)))
+    vortex_charges.append(-1)
+
+# Ring 2: 6 vortices
+for i in range(6):
+    ang = i * (2 * np.pi / 6) + np.pi / 6
+    vortex_coords.append((a0 * np.sqrt(3) * np.cos(ang), a0 * np.sqrt(3) * np.sin(ang)))
+    vortex_charges.append(+1)
+
+# Ring 3: 12 vortices
+for i in range(12):
+    ang = i * (2 * np.pi / 12)
+    vortex_coords.append((2 * a0 * np.cos(ang), 2 * a0 * np.sin(ang)))
+    vortex_charges.append(-1 if i % 2 == 0 else +1)
+
+vortex_coords = np.array(vortex_coords)
+vortex_charges = np.array(vortex_charges)
+
+# Initialize seed wavefunction with phase winding
+psi = np.ones((N, N), dtype=complex) * np.sqrt(n0)
+for (vx, vy), charge in zip(vortex_coords, vortex_charges):
+    r = np.hypot(X - vx, Y - vy)
+    theta = np.arctan2(Y - vy, X - vx)
+    profile = r / np.sqrt(r ** 2 + 2 * xi ** 2)
+    psi *= profile * np.exp(1j * charge * theta)
+
+# Hexagonal optical pinning potential + harmonic boundary trap
+k_mag = 2 * np.pi / a0
+k1 = np.array([k_mag, 0.0])
+k2 = np.array([-k_mag / 2, k_mag * np.sqrt(3) / 2])
+k3 = np.array([-k_mag / 2, -k_mag * np.sqrt(3) / 2])
+
+V_0 = 1.5
+V_pin = -V_0 * (
+        np.cos(k1[0] * X + k1[1] * Y) +
+        np.cos(k2[0] * X + k2[1] * Y) +
+        np.cos(k3[0] * X + k3[1] * Y)
+)
+V_trap = 0.5 * 0.015 ** 2 * (X ** 2 + Y ** 2) ** 2
+V_total = V_pin + V_trap
+
+# Imaginary time kinetic operator: exp(-hbar * K^2 * dtau / (2*m))
+exp_K_iT = np.exp(-(hbar * K2 / (2 * m)) * (dtau / 2.0))
+
+
+def step_gpe_imaginary(psi_in):
+    """Advances state by dtau in imaginary time and re-normalizes."""
+    # Half step kinetic diffusion
+    psi_k = np.fft.fft2(psi_in) * exp_K_iT
+    psi_tmp = np.fft.ifft2(psi_k)
+
+    # Full step potential/nonlinear decay
+    V_eff = V_total + g * np.abs(psi_tmp) ** 2
+    psi_tmp *= np.exp(-V_eff * dtau / hbar)
+
+    # Half step kinetic diffusion
+    psi_k = np.fft.fft2(psi_tmp) * exp_K_iT
+    psi_out = np.fft.ifft2(psi_k)
+
+    # Renormalization to fix total particle number N
+    current_norm = np.sqrt(np.sum(np.abs(psi_out) ** 2) * dx ** 2)
+    psi_out *= (target_norm / current_norm)
+    return psi_out
+
+
+# -----------------------------------------------------------------------------
+# 3. Relaxation Pre-computation
+# -----------------------------------------------------------------------------
+print(f"Running Imaginary Time Propagation ({total_frames} iterations)...")
+history_dens = []
+history_phase = []
+
+for frame in range(total_frames):
+    for _ in range(steps_per_frame):
+        psi = step_gpe_imaginary(psi)
+
+    history_dens.append(np.abs(psi) ** 2)
+    history_phase.append(np.angle(psi))
+
+print("Relaxation complete. Displaying equilibrium state.")
+
+# -----------------------------------------------------------------------------
+# 4. Interactive Visualization
+# -----------------------------------------------------------------------------
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11, 5.5))
+plt.subplots_adjust(bottom=0.2)
+
+im_dens = ax1.imshow(history_dens[0], extent=[-L / 2, L / 2, -L / 2, L / 2], origin='lower', cmap='viridis', vmin=0,
+                     vmax=1.5)
+ax1.set_title("Relaxed Density $|\\psi|^2$ (Ground State Search)")
+ax1.set_xlabel("x")
+ax1.set_ylabel("y")
+fig.colorbar(im_dens, ax=ax1, fraction=0.046, pad=0.04)
+
+im_phase = ax2.imshow(history_phase[0], extent=[-L / 2, L / 2, -L / 2, L / 2], origin='lower', cmap='twilight',
+                      vmin=-np.pi, vmax=np.pi)
+ax2.set_title("Ground State Phase Map $\\arg(\\psi)$")
+ax2.set_xlabel("x")
+fig.colorbar(im_phase, ax=ax2, fraction=0.046, pad=0.04)
+
+ax_slider = plt.axes([0.2, 0.05, 0.6, 0.03])
+time_slider = Slider(
+    ax=ax_slider,
+    label='Relax Step',
+    valmin=0,
+    valmax=total_frames - 1,
+    valinit=0,
+    valfmt='%0.0f'
+)
+
+
+def update(val):
+    frame = int(time_slider.val)
+    im_dens.set_data(history_dens[frame])
+    im_phase.set_data(history_phase[frame])
+    fig.canvas.draw_idle()
+
+
+time_slider.on_changed(update)
+plt.show()
