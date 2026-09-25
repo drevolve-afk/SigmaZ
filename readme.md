@@ -13,3 +13,9 @@ Moiré Stacking: simulate six-sheeted Moiré stack geometries, generating dynami
 Topological Non-Local Transport: Analysis of how topological defect triads generate non-local phase switching through elastoresonant Witten induction (53-57).
 
 Phase-Space Engine: Interactive Nambu-Zernike-Anderson phase space simulations and Hartree-Fock-Bogoliubov (HFB) Hamiltonian solvers (58, 59).
+
+Z Bosons: (62, 63, 64).
+
+Plaquette Modeling: (65, 66).
+
+Polygonal Damping: (67).
