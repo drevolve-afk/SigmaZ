@@ -20,4 +20,6 @@ Plaquette Modeling: (65, 66).
 
 Polygonal Damping: (67, 67.1).
 
-Full Wannier Interpolation Engine: implementation of Wigner-Seitz degeneracy weights, exact first/second $\mathbf{k}$-derivatives, Berry curvature via Kubo summation, dense Brillouin-zone density of states (DOS) / anomalous Hall integration, and a Nelder-Mead / Newton Weyl-node finder—demonstrated on a synthetic 2-band Weyl semimetal benchmark sampled on a coarse $8 \times 8 \times 8$ ab initio grid (92).
+Full Wannier Basis Interpolation Engine: implementation of Wigner-Seitz degeneracy weights, exact first/second $\mathbf{k}$-derivatives, Berry curvature via Kubo summation, dense Brillouin-zone density of states (DOS) / anomalous Hall integration, and a Nelder-Mead / Newton Weyl-node finder—demonstrated on a synthetic 2-band Weyl semimetal benchmark sampled on a coarse $8 \times 8 \times 8$ ab initio grid (92).
+
+Effective Mass Tensor/Wannier Interpolator: Adding eval_effective_mass_tensor to WannierInterpolator vectorizes the intraband curvature and interband $\mathbf{k}\cdot\mathbf{p}$ summation across arbitrary batches of $\mathbf{k}$-points and extracts the principal effective masses $m^*_i / m_e$ by diagonalizing the $3 \times 3$ inverse mass tensor (93).
